@@ -12,6 +12,9 @@ const log = require('./util/logger');
  * Shape:
  *   {
  *     lastEventNumber: number,   // high-water mark of handled device history events
+ *     markAdvancePending: bool,  // a record was written but the mark couldn't be
+ *                                // advanced past it (disconnect / failed head read);
+ *                                // next startup must skip past it, not re-import it
  *     openSession: {             // the currently-open Hours record, or null
  *       airtableRecordId, facet, startMs, billableRoleId, adventureId, type
  *     } | null
@@ -20,7 +23,7 @@ const log = require('./util/logger');
 class Store {
   constructor(filePath) {
     this.filePath = filePath;
-    this.data = { lastEventNumber: -1, openSession: null };
+    this.data = { lastEventNumber: -1, markAdvancePending: false, openSession: null };
     this._load();
   }
 
@@ -51,6 +54,18 @@ class Store {
   setLastEventNumber(n) {
     if (n > this.data.lastEventNumber) {
       this.data.lastEventNumber = n;
+      this._save();
+    }
+  }
+
+  get markAdvancePending() {
+    return this.data.markAdvancePending === true;
+  }
+
+  setMarkAdvancePending(pending) {
+    const v = !!pending;
+    if (this.data.markAdvancePending !== v) {
+      this.data.markAdvancePending = v;
       this._save();
     }
   }

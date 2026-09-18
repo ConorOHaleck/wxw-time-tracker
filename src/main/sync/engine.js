@@ -72,18 +72,24 @@ class SyncEngine extends EventEmitter {
       // the disconnected gap is not billed. Mark everything the die recorded
       // during the gap as handled so reconcile can't back-bill it, then start
       // fresh below.
-      try {
-        const head = await this.device.getLastEventNumber(this.histOpts);
-        if (head >= 0) this.store.setLastEventNumber(head);
-      } catch (e) {
-        log.warn('engine: reconnect could not advance history mark', e.message);
-      }
+      await this._advanceMarkToHead();
     } else {
       this._everReady = true;
       // First connect this run: recover a session left open when the app last
-      // closed, and backfill anything the die recorded while the app was closed.
+      // closed.
       await this._recoverOpenSession();
-      await this._reconcile();
+      if (this.store.markAdvancePending) {
+        // The previous run wrote one or more Hours records it couldn't advance
+        // the mark past (closed on disconnect, or a failed head read) and then
+        // quit before reconnecting. Those sessions are already in Airtable, so
+        // skip past them — re-importing them here is what produced duplicates.
+        // The disconnected gap they sit in isn't billed either (Option B).
+        log.info('engine: prior run left unmarked live sessions — advancing mark, skipping backfill');
+        await this._advanceMarkToHead();
+      } else {
+        // Backfill anything the die recorded while the app was cleanly closed.
+        await this._reconcile();
+      }
     }
 
     // Begin the current live session if the device is sitting on a trackable
@@ -191,15 +197,20 @@ class SyncEngine extends EventEmitter {
     log.info('engine: closed Hours', c.airtableRecordId, 'duration', durationSec.toFixed(0), 's');
 
     // On a normal face change the just-completed session is the device's latest
-    // history event; mark it handled so reconcile won't import it again. On a
-    // disconnect close, GATT is down (skipHistoryMark) — the reconnect advances
-    // the mark instead.
-    if (!skipHistoryMark) {
+    // history event; mark it handled so reconcile won't import it again. If that
+    // read fails — or this is a disconnect close (GATT is down) — flag that the
+    // mark is behind a written record, so the next startup skips past it instead
+    // of re-importing it (the cause of duplicate Hours).
+    if (skipHistoryMark) {
+      this.store.setMarkAdvancePending(true);
+    } else {
       try {
         const head = await this.device.getLastEventNumber(this.histOpts);
         if (head >= 0) this.store.setLastEventNumber(head);
+        this.store.setMarkAdvancePending(false);
       } catch (e) {
         log.warn('engine: could not read head event after close', e.message);
+        this.store.setMarkAdvancePending(true);
       }
     }
     this.store.clearOpenSession();
@@ -253,6 +264,23 @@ class SyncEngine extends EventEmitter {
       log.warn('engine: could not finalize recovered session', e.message);
     }
     this.store.clearOpenSession();
+  }
+
+  /**
+   * Skip the history high-water mark forward to the device's latest event and
+   * clear the "mark behind a written record" flag. Used on reconnect and at
+   * startup after an unclean prior run, so reconcile can never re-import a
+   * session that was already written live (which produced duplicate Hours).
+   */
+  async _advanceMarkToHead() {
+    try {
+      const head = await this.device.getLastEventNumber(this.histOpts);
+      if (head >= 0) this.store.setLastEventNumber(head);
+      this.store.setMarkAdvancePending(false);
+    } catch (e) {
+      // Leave the pending flag set so the next startup retries the skip.
+      log.warn('engine: could not advance history mark to head', e.message);
+    }
   }
 
   async _reconcile() {
