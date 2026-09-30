@@ -135,6 +135,19 @@ select:disabled { opacity: 0.6; }
   margin: 0 0 12px;
   line-height: 1.45;
 }
+.warn.dismissible { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.warn.dismissible span { flex: 1; }
+.warn-dismiss {
+  background: transparent;
+  border: none;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+.warn-dismiss:hover { opacity: 1; }
 
 .advanced { margin-bottom: 14px; font-size: 13px; }
 .advanced summary { cursor: pointer; color: var(--muted); padding: 6px 0; }

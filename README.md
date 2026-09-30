@@ -194,6 +194,26 @@ NSIS build fails with *"A required privilege is not held by the client."* Two fi
 - Local state (`state.json` in `userData`) persists the high-water mark and the open session,
   so a restart finalizes a session that was open when the app closed.
 
+## Reliability: writes survive outages and crashes (v0.1.20)
+
+TimeFlip2's BLE radio is weak and laptops get closed mid-session — the app is built to absorb
+that instead of silently losing time:
+
+- **`src/main/airtable/client.js`** retries transient failures (network errors, timeouts,
+  429, 5xx) with exponential backoff (~31s) before giving up, with a 20s per-request timeout.
+- **`src/main/sync/engine.js`** persists a session's intent (`store.openSession`, including
+  `pendingEndMs` once a close is requested) to disk **before** attempting the corresponding
+  Airtable call, and only advances the history high-water mark **after** a write is confirmed
+  — never speculatively. If Airtable stays unreachable longer than the client's own retry
+  budget, the engine keeps retrying with its own capped backoff (3s → 5min, indefinitely for
+  retryable errors) via `_ensureSessionWritten()`. A crash or forced quit mid-write resumes the
+  exact same write on the next launch (`_recoverOpenSession()`) instead of losing the session.
+- An error that looks like a real misconfiguration (bad token, missing table — anything other
+  than a network blip or 429/5xx) stops auto-retrying and surfaces a banner/tray line instead
+  of hammering the API forever; it retries again on the next BLE reconnect or app relaunch.
+- `test/engine-durability.test.js` covers this with failure-injection fakes (create/close
+  failing N times then succeeding, a restart mid-retry, a non-retryable error).
+
 ## TimeFlip2 BLE protocol reference
 
 Verified against the DI-GROUP "BLE protocol ver4" doc and the `pytimefliplib` v4 client.

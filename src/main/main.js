@@ -164,9 +164,18 @@ function refreshTrayMenu() {
       : s.connected
         ? `Connected — face ${s.currentFacet || '-'}${s.tracking ? ' (tracking)' : ''}`
         : `Disconnected (${s.bleState || 'idle'})`;
+  // A save to Airtable stuck retrying (or blocked) for a while is worth
+  // surfacing here even when everything else looks fine.
+  const writeLine =
+    s.writeStatus === 'blocked'
+      ? "⚠ Couldn't save to Airtable — needs attention"
+      : s.writeStatus === 'retrying'
+        ? '⚠ Saving to Airtable — retrying'
+        : null;
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: statusLine, enabled: false },
+      ...(writeLine ? [{ label: writeLine, enabled: false }] : []),
       { type: 'separator' },
       { label: 'Show window', click: () => (mainWindow ? mainWindow.show() : createWindow()) },
       {

@@ -3,10 +3,27 @@
 const log = require('../util/logger');
 
 const API_ROOT = 'https://api.airtable.com/v0';
+const REQUEST_TIMEOUT_MS = 20000;
+// Backoff schedule for retryable failures (network errors, timeouts, 429, 5xx).
+// ~31s of automatic retry absorbs the large majority of transient wifi blips
+// before the caller ever sees a failure.
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
+
+/** True for errors worth retrying automatically: network blips, timeouts, rate
+ * limits, and server-side failures. False for anything that looks like a real
+ * misconfiguration (bad token, missing record, bad field) that retrying won't fix. */
+function isRetryable(err) {
+  if (err.name === 'AbortError') return true; // our own timeout
+  if (typeof err.status === 'number') return err.status === 429 || err.status >= 500;
+  return true; // fetch threw (DNS/connection failure) — assume transient
+}
 
 /**
  * Minimal Airtable REST client over the built-in fetch (Electron main / Node 18+).
- * Handles auth, JSON, and the 429 rate limit with a single backoff retry.
+ * Handles auth, JSON, request timeouts, and retries transient failures
+ * (network errors, timeouts, 429, 5xx) with exponential backoff. Errors thrown
+ * to the caller carry `.retryable` so a caller with its own longer-lived retry
+ * loop (SyncEngine) can decide whether to keep trying or stop and surface it.
  */
 class AirtableClient {
   constructor({ token, baseId }) {
@@ -17,26 +34,58 @@ class AirtableClient {
 
   async _request(method, urlPath, body, attempt = 0) {
     const url = `${API_ROOT}/${this.baseId}/${urlPath}`;
-    const res = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-    if (res.status === 429 && attempt < 1) {
-      // Airtable: 5 req/sec/base. Back off and retry once.
-      await new Promise((r) => setTimeout(r, 1500));
-      return this._request(method, urlPath, body, attempt + 1);
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      return this._retryOrThrow(err, method, urlPath, body, attempt);
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if ((res.status === 429 || res.status >= 500) && attempt < RETRY_DELAYS_MS.length) {
+      const err = Object.assign(new Error(`Airtable ${method} ${urlPath} -> ${res.status}`), {
+        status: res.status,
+      });
+      return this._retryOrThrow(err, method, urlPath, body, attempt);
     }
 
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`Airtable ${method} ${urlPath} -> ${res.status}: ${text}`);
+      const err = new Error(`Airtable ${method} ${urlPath} -> ${res.status}: ${text}`);
+      err.status = res.status;
+      err.retryable = false; // reached max retries above, or a non-retryable 4xx
+      throw err;
     }
     return text ? JSON.parse(text) : {};
+  }
+
+  /** Retry a failed attempt (network error or 429/5xx) with backoff, or give up. */
+  async _retryOrThrow(err, method, urlPath, body, attempt) {
+    const retryable = isRetryable(err);
+    if (retryable && attempt < RETRY_DELAYS_MS.length) {
+      const delay = RETRY_DELAYS_MS[attempt];
+      log.warn(
+        `airtable: ${method} ${urlPath} failed (${err.message}), retrying in ${delay}ms`,
+        `(attempt ${attempt + 1}/${RETRY_DELAYS_MS.length})`
+      );
+      await new Promise((r) => setTimeout(r, delay));
+      return this._request(method, urlPath, body, attempt + 1);
+    }
+    err.retryable = retryable;
+    if (err.name === 'AbortError') err.message = `Airtable ${method} ${urlPath} timed out`;
+    throw err;
   }
 
   /**

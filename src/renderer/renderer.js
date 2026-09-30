@@ -4,6 +4,10 @@ const $ = (id) => document.getElementById(id);
 let snapshot = null;
 let pairedName = '';
 let devices = [];
+// Which occurrence of the write-status warning the user has dismissed —
+// keyed by writeStatusSince, so dismissing silences THIS outage but a fresh
+// one later (a new writeStatusSince) still shows the banner.
+let dismissedWriteStatusSince = null;
 
 function show(view) {
   $('setupView').classList.toggle('hidden', view !== 'setup');
@@ -103,6 +107,22 @@ function render(s) {
     ownerWarn.classList.remove('hidden');
   } else {
     ownerWarn.classList.add('hidden');
+  }
+
+  // A save to Airtable that's stuck retrying (or given up) is worth surfacing
+  // — but not for a brief blip already absorbed silently, so wait 30s before
+  // showing anything. Dismissed per-occurrence (see dismissedWriteStatusSince).
+  const writeWarn = $('writeWarn');
+  const writeStuckMs = s2.writeStatusSince ? Date.now() - s2.writeStatusSince : 0;
+  const dismissed = s2.writeStatusSince && s2.writeStatusSince === dismissedWriteStatusSince;
+  if (s2.writeStatus === 'blocked' && writeStuckMs > 30000 && !dismissed) {
+    $('writeWarnText').textContent = "⚠ Couldn't save to Airtable — this needs attention (see the log, or ask an admin).";
+    writeWarn.classList.remove('hidden');
+  } else if (s2.writeStatus === 'retrying' && writeStuckMs > 30000 && !dismissed) {
+    $('writeWarnText').textContent = '⚠ Saving to Airtable is taking a while — retrying automatically, nothing is lost.';
+    writeWarn.classList.remove('hidden');
+  } else {
+    writeWarn.classList.add('hidden');
   }
 
   // Pills under the Adventure name: billable role (distinguishes two faces on
@@ -356,6 +376,11 @@ $('personSelect').addEventListener('change', () => {
 $('deviceSelect').addEventListener('change', refreshDeviceWarning);
 $('manualDevice').addEventListener('change', updateOverrideVisibility);
 $('saveBtn').addEventListener('click', saveSettings);
+
+$('writeWarnDismiss').addEventListener('click', () => {
+  if (snapshot) dismissedWriteStatusSince = snapshot.writeStatusSince;
+  render(snapshot);
+});
 
 $('pauseBtn').addEventListener('click', async () => {
   const btn = $('pauseBtn');

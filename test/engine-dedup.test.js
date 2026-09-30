@@ -84,16 +84,25 @@ async function testNoDuplicateAfterDisconnectRestart() {
   const eng1 = new SyncEngine({ device: makeDevice(), mapper, store, airtable: makeAirtable(), cfg });
   eng1.trackingSince = t0;
   eng1._everReady = true;
-  eng1.current = { facet: 5, startMs: t0, airtableRecordId: null, tracked: true, createTimer: null };
-  await eng1._createOpenRecord();
+  const session = {
+    facet: 5,
+    startMs: t0,
+    airtableRecordId: null,
+    pendingEndMs: null,
+    skipHistoryMark: false,
+    closed: false,
+  };
+  eng1.current = { facet: 5, startMs: t0, tracked: true, createTimer: null, session };
+  await eng1._ensureSessionWritten(session); // performs the create
   await eng1._closeCurrent(Date.now(), { skipHistoryMark: true });
+  await eng1._writeChain; // the close is enqueued, not awaited by _closeCurrent itself
   assert.strictEqual(store.markAdvancePending, true, 'disconnect close must flag markAdvancePending');
   assert.strictEqual(store.lastEventNumber, -1, 'disconnect close must not advance the mark');
 
   // --- run 2: restart. The die now has that session in history as event 0 ---
-  const session = { eventNumber: 0, facet: 5, paused: false, startMs: t0, durationSeconds: 100, endMs: t0 + 100000 };
+  const historyRec = { eventNumber: 0, facet: 5, paused: false, startMs: t0, durationSeconds: 100, endMs: t0 + 100000 };
   const at2 = makeAirtable();
-  const eng2 = new SyncEngine({ device: makeDevice({ head: 0, history: [session] }), mapper, store, airtable: at2, cfg });
+  const eng2 = new SyncEngine({ device: makeDevice({ head: 0, history: [historyRec] }), mapper, store, airtable: at2, cfg });
   await eng2._onReady();
   await eng2.stop();
 

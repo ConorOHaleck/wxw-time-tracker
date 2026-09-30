@@ -16,9 +16,17 @@ const log = require('./util/logger');
  *                                // advanced past it (disconnect / failed head read);
  *                                // next startup must skip past it, not re-import it
  *     openSession: {             // the currently-open Hours record, or null
- *       airtableRecordId, facet, startMs, billableRoleId, adventureId, type
+ *       airtableRecordId,        // null until the create is confirmed written
+ *       facet, startMs,
+ *       pendingEndMs,            // set when a close was requested but not yet
+ *                                 // confirmed written; null otherwise
  *     } | null
  *   }
+ *
+ * openSession is persisted as soon as a session is decided (past
+ * minSessionSeconds), before the Airtable call is attempted — not after it
+ * succeeds — so a crash or forced quit mid-write never loses the session; the
+ * next startup finds it here and resumes the write instead of losing it.
  */
 class Store {
   constructor(filePath) {
