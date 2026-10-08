@@ -13,12 +13,14 @@ const { AirtableClient } = require('./airtable/client');
 const { FaceMapper } = require('./airtable/mapper');
 const { BleBridge } = require('./ble/bridge');
 const { SyncEngine } = require('./sync/engine');
+const { trayStatus, statusIcon } = require('./trayIcon');
 
 const APP_NAME = 'WxW Time Tracker';
 
 let mainWindow = null;
 let bleWindow = null;
 let tray = null;
+let trayColor = null; // badge color currently shown on the tray icon
 let engine = null;
 let device = null;
 let store = null;
@@ -145,10 +147,7 @@ function learnDevice(deviceId, deviceName) {
 }
 
 function createTray() {
-  let icon = appIcon();
-  if (icon) icon = icon.resize({ width: 18, height: 18 });
-  tray = new Tray(icon || nativeImage.createEmpty());
-  tray.setToolTip(APP_NAME);
+  tray = new Tray(nativeImage.createEmpty());
   refreshTrayMenu();
   tray.on('click', () => (mainWindow ? mainWindow.show() : createWindow()));
 }
@@ -157,6 +156,19 @@ function refreshTrayMenu() {
   if (!tray) return;
   const s = lastSnapshot || {};
   const configured = settingsStore.isComplete(currentSettings);
+
+  // Status badge on the icon + hover tooltip, so the state is visible without
+  // opening the window.
+  const status = trayStatus(s, configured);
+  if (status.color !== trayColor) {
+    const base = appIcon();
+    if (base) {
+      tray.setImage(statusIcon(base, status.color));
+      trayColor = status.color;
+    }
+  }
+  tray.setToolTip(`${APP_NAME} — ${status.text}`);
+
   const statusLine = !configured
     ? 'Setup needed'
     : s.paused
