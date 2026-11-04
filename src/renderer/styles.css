@@ -135,8 +135,10 @@ select:disabled { opacity: 0.6; }
   margin: 0 0 12px;
   line-height: 1.45;
 }
-.warn.dismissible { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+/* :not(.hidden) — a bare `display: flex` here out-ranks `.hidden` and the banner never hides. */
+.warn.dismissible:not(.hidden) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .warn.dismissible span { flex: 1; }
+#needsEndText { white-space: pre-line; }
 .warn-dismiss {
   background: transparent;
   border: none;

@@ -18,6 +18,9 @@ const TABLES = {
   people: 'tblDM0kyR5FtWtu1W',
   hoursTesting: 'tbll6GJlXkJyjhPom',
   hoursProduction: 'tblOtz0vowbHJnuAG',
+  // The payroll chain behind Hours: Pay Periods -> Adventure Timesheets -> payroll.
+  payPeriods: 'tblAtkhiYTRFtPJr5',
+  timesheets: 'tblyneDc4145rpkd2',
 };
 
 const FIELDS = {
@@ -47,6 +50,8 @@ const FIELDS = {
     // "Project Name"; fall back to the "Project" primary formula (id + name).
     projectName: 'fldqG21IJZ9BXDIVw',
     project: 'fldpeovVxIjgfrxJq',
+    // Inverse of Adventure Timesheet.Adventure — every timesheet on this Adventure.
+    timesheets: 'fldybjeLcuxdNhjoZ',
   },
   billableRoles: {
     // Prefer the bare role ("Senior Manager"); fall back to the primary formula
@@ -54,6 +59,25 @@ const FIELDS = {
     // on one Adventure, so this is what tells two such faces apart.
     role: 'fldfQTrMQlm8rc0QR',
     name: 'fldx1S3OVDB2Uq8P3',
+    // Inverse of Adventure Timesheet.Billable Role — every timesheet for this role.
+    timesheets: 'fld8te7boCEO0GBP5',
+  },
+  payPeriods: {
+    // "11/1/2026-11/15/2026" — the same text Hours' Pay Period Range Check yields.
+    range: 'fldhmYaHfGBezIDAX',
+    // Inverse of Adventure Timesheet.Pay Period — every timesheet in this period.
+    timesheets: 'fldvBsOKr2NsGgGhf',
+  },
+  timesheets: {
+    billableRole: 'fldmsszq5dTio5z5m',
+    adventure: 'fldoELHLzvtEydXL6',
+    payPeriod: 'fldicJvsdDTfR9di0',
+    hours: 'fldWoihKkd9xoYK2y',
+    name: 'fldqj3nwM7ed9Utuq',
+    // A timesheet the base's own de-dupe automation has retired — never link to one.
+    duplicate: 'fld1OZHAep7YsVypI',
+    // Auto-number; the de-dupe automation keeps the lowest.
+    id: 'fld0wGtU0Fz8bnWvi',
   },
   deliverables: {
     // Prefer the clean "Name" ("TRMC Whitepaper"); fall back to the "Title"
@@ -78,6 +102,16 @@ const FIELDS = {
     start: 'fldbbAYHgocJUtUQ3',
     end: 'flderQED0KbPc0RDh',
     type: 'fld6qcyLdJa8Bk3SZ',
+    // Only production Hours has these (Hours Testing has no Deliverable link, and
+    // its Pay Period / Timesheet links point into the real payroll tables, which
+    // Development mode must never touch).
+    deliverable: 'fldq8lqNp1rg9esL8',
+    payPeriod: 'fldzhr7xWbUrZEcpN',
+    timesheet: 'fldtXlfOLU4UPUaK2',
+    // Formula: the pay-period range text Airtable derives from Start. Reading it
+    // back after create keeps the app's pay-period choice identical to the
+    // base's own "Start date populated Pay Period" automation, boundaries included.
+    payPeriodRange: 'fldM94ROBizwIcE7o',
   },
 };
 

@@ -235,6 +235,8 @@ class FaceMapper {
     if (this.hoursUserId) fields[hf.name] = { id: this.hoursUserId };
     if (m && m.billableRoleId) fields[hf.billableRole] = [m.billableRoleId];
     if (m && m.adventureId) fields[hf.adventure] = [m.adventureId];
+    // The face's Deliverable, when it has one (Hours Testing has no such field).
+    if (m && m.deliverableId && hf.deliverable) fields[hf.deliverable] = [m.deliverableId];
     if (m && m.hourType) fields[hf.type] = m.hourType; // Hour Type names match Hours "Type" choices
     fields[hf.start] = new Date(startMs).toISOString();
     return fields;

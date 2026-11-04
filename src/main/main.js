@@ -184,10 +184,16 @@ function refreshTrayMenu() {
       : s.writeStatus === 'retrying'
         ? '⚠ Saving to Airtable — retrying'
         : null;
+  // Entries the app deliberately left without an End time (it lost track).
+  const needsEndCount = (s.needsEnd || []).length;
+  const endLine = needsEndCount
+    ? `⚠ ${needsEndCount} time ${needsEndCount === 1 ? 'entry needs' : 'entries need'} an End time`
+    : null;
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: statusLine, enabled: false },
       ...(writeLine ? [{ label: writeLine, enabled: false }] : []),
+      ...(endLine ? [{ label: endLine, enabled: false }] : []),
       { type: 'separator' },
       { label: 'Show window', click: () => (mainWindow ? mainWindow.show() : createWindow()) },
       {
@@ -336,6 +342,9 @@ ipcMain.handle('reconcile-now', async () => {
   if (engine) await engine._reconcile();
   return engine ? engine.snapshot() : lastSnapshot;
 });
+
+// The person has seen the "entries need an End time" notice.
+ipcMain.handle('needs-end:dismiss', () => (engine ? engine.dismissNeedsEnd() : lastSnapshot));
 
 // Re-read the face setup from Airtable without restarting the app.
 ipcMain.handle('resync-faces', async () => {

@@ -191,8 +191,8 @@ NSIS build fails with *"A required privilege is not held by the client."* Two fi
 - **Reconcile** (on connect + every `reconcileIntervalMinutes`) pages onboard history and
   backfills only sessions that completed **before** live tracking began — i.e. while the app
   was closed or out of range. It never re-imports a session the live path already handled.
-- Local state (`state.json` in `userData`) persists the high-water mark and the open session,
-  so a restart finalizes a session that was open when the app closed.
+- Local state (`state.json` in `userData`) persists the high-water mark and every session whose
+  write isn't finished, so a restart resumes them (see below).
 
 ## Reliability: writes survive outages and crashes (v0.1.20)
 
@@ -201,7 +201,7 @@ that instead of silently losing time:
 
 - **`src/main/airtable/client.js`** retries transient failures (network errors, timeouts,
   429, 5xx) with exponential backoff (~31s) before giving up, with a 20s per-request timeout.
-- **`src/main/sync/engine.js`** persists a session's intent (`store.openSession`, including
+- **`src/main/sync/engine.js`** persists a session's intent (`store.sessions`, including
   `pendingEndMs` once a close is requested) to disk **before** attempting the corresponding
   Airtable call, and only advances the history high-water mark **after** a write is confirmed
   — never speculatively. If Airtable stays unreachable longer than the client's own retry
@@ -213,6 +213,45 @@ that instead of silently losing time:
   of hammering the API forever; it retries again on the next BLE reconnect or app relaunch.
 - `test/engine-durability.test.js` covers this with failure-injection fakes (create/close
   failing N times then succeeding, a restart mid-retry, a non-retryable error).
+
+## One flip = one entry; never guess an End time
+
+- **Creation is idempotent.** Before creating an Hours entry the engine looks for an existing
+  one for the same person with exactly the same `Start` and reuses it, so a retried write, a
+  restarted engine or a duplicated event can never add a second payroll row. `_beginSession`
+  is also idempotent, and the bridge's `facet` event that follows `ready` on every connect is
+  deferred until startup recovery finishes (both used to start their own session).
+- **An End is written only when the app actually saw the session end** (a face flip, the Pause
+  button) **or the die's own history confirms it.** When it loses track — the Bluetooth link
+  drops, the computer slept or the app froze (heartbeat gap > 30s), or the app restarted and
+  can't vouch for the gap — the entry is created/kept **with a blank End** and flagged in
+  `state.json` (`needsEnd`); the window and tray show a dismissable notice so the person sets
+  the End themselves. (The base's 4:30pm timesheet automation ignores entries without an End,
+  which is why the app links them to their timesheet itself at write time — see below.)
+- **Restart rule:** an open entry is resumed only if the app was gone ≤ 5 min *and* the die's
+  history shows nothing new since (`_recoverLiveSession`). Otherwise: use the die's recorded
+  End if its history has the session, else leave the End blank and flag it.
+- Tests: `test/engine-policy.test.js`, `test/engine-durability.test.js`.
+
+## Pay Period, Adventure Timesheet and Deliverable
+
+Besides Name / Billable Role / Adventure / Type / Start / End, a production Hours entry now
+also gets:
+
+- **Pay Period + Adventure Timesheet**, linked at write time (`src/main/airtable/timesheets.js`).
+  The Pay Period is read back from the new record's own `Pay Period Range Check` formula so it
+  always agrees with the base's "Hours: Start date populated Pay Period" automation, boundaries
+  included. The Timesheet is found by the same key the daily "create Adventure Timesheet"
+  automation uses — Billable Role + Adventure + Pay Period, ignoring timesheets marked
+  `Duplicate` (lowest I.D. wins) — by intersecting the three records' inverse link lists. If none
+  exists it is created with the automation's fields; if another creator races it, the app
+  converges on the lowest I.D. and marks its own `Duplicate`. Linking runs beside the write
+  chain, never in it: a slow or failed lookup can't delay or lose an End (the daily automation
+  remains the backstop).
+- **Deliverable**, from the Face's Deliverable link.
+- **Development mode (Hours Testing) touches none of this** — Pay Periods and Adventure
+  Timesheets are real payroll tables, and Hours Testing has no Deliverable field.
+- Tests: `test/timesheets.test.js`, and the linking cases in `test/engine-policy.test.js`.
 
 ## TimeFlip2 BLE protocol reference
 

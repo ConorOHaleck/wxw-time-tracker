@@ -28,6 +28,8 @@ function buildConfig(settings, token) {
         billableRoles: TABLES.billableRoles,
         deliverables: TABLES.deliverables,
         people: TABLES.people,
+        payPeriods: TABLES.payPeriods,
+        timesheets: TABLES.timesheets,
         hoursTarget: useProd ? TABLES.hoursProduction : TABLES.hoursTesting,
       },
       fields: {
@@ -37,8 +39,13 @@ function buildConfig(settings, token) {
         billableRoles: FIELDS.billableRoles,
         deliverables: FIELDS.deliverables,
         people: FIELDS.people,
+        payPeriods: FIELDS.payPeriods,
+        timesheets: FIELDS.timesheets,
         hours: useProd ? FIELDS.hoursProduction : FIELDS.hoursTesting,
       },
+      // Pay Period / Adventure Timesheet are real payroll tables. Development
+      // mode (Hours Testing) must never create or link records in them.
+      linkTimesheets: useProd,
     },
     device: {
       timeflipRecordId: settings.timeflipRecordId,

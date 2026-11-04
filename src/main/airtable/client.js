@@ -132,8 +132,14 @@ class AirtableClient {
     );
   }
 
+  // Responses are keyed by field id (like reads), so callers can pick computed
+  // fields — e.g. a formula result — out of the response by stable id.
   async createRecord(tableId, fields, { typecast = true } = {}) {
-    const data = await this._request('POST', tableId, { fields, typecast });
+    const data = await this._request('POST', tableId, {
+      fields,
+      typecast,
+      returnFieldsByFieldId: true,
+    });
     log.debug('airtable: created', tableId, data.id);
     return data;
   }
@@ -142,7 +148,7 @@ class AirtableClient {
     const data = await this._request(
       'PATCH',
       `${tableId}/${encodeURIComponent(recordId)}`,
-      { fields, typecast }
+      { fields, typecast, returnFieldsByFieldId: true }
     );
     log.debug('airtable: updated', tableId, recordId);
     return data;

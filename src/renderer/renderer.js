@@ -125,6 +125,22 @@ function render(s) {
     writeWarn.classList.add('hidden');
   }
 
+  // Entries the app deliberately left without an End time because it lost
+  // track of when they ended — the person needs to set those in Airtable.
+  const needsEnd = s2.needsEnd || [];
+  const needsEndWarn = $('needsEndWarn');
+  if (needsEnd.length) {
+    const when = (ms) =>
+      new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const lines = needsEnd.map((e) => `• ${e.label} — started ${when(e.startMs)} (${e.reason})`);
+    $('needsEndText').textContent =
+      `⚠ The app lost track of when ${needsEnd.length === 1 ? 'this entry' : 'these entries'} ended, ` +
+      `so the End is blank — please set it in Airtable:\n${lines.join('\n')}`;
+    needsEndWarn.classList.remove('hidden');
+  } else {
+    needsEndWarn.classList.add('hidden');
+  }
+
   // Pills under the Adventure name: billable role (distinguishes two faces on
   // the same project) and, if set, the associated Deliverable.
   setChip('roleChip', s2.tracking && s2.billableRoleName);
@@ -380,6 +396,11 @@ $('saveBtn').addEventListener('click', saveSettings);
 $('writeWarnDismiss').addEventListener('click', () => {
   if (snapshot) dismissedWriteStatusSince = snapshot.writeStatusSince;
   render(snapshot);
+});
+
+$('needsEndDismiss').addEventListener('click', async () => {
+  const next = await window.timeflip.dismissNeedsEnd();
+  render(next);
 });
 
 $('pauseBtn').addEventListener('click', async () => {

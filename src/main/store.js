@@ -15,30 +15,52 @@ const log = require('./util/logger');
  *     markAdvancePending: bool,  // a record was written but the mark couldn't be
  *                                // advanced past it (disconnect / failed head read);
  *                                // next startup must skip past it, not re-import it
- *     openSession: {             // the currently-open Hours record, or null
+ *     sessions: [{               // Hours entries whose write isn't finished yet
  *       airtableRecordId,        // null until the create is confirmed written
  *       facet, startMs,
  *       pendingEndMs,            // set when a close was requested but not yet
- *                                 // confirmed written; null otherwise
- *     } | null
+ *                                // confirmed written; null otherwise
+ *       abandoned, abandonReason // End deliberately withheld (we lost track)
+ *     }]
  *   }
  *
- * openSession is persisted as soon as a session is decided (past
- * minSessionSeconds), before the Airtable call is attempted — not after it
- * succeeds — so a crash or forced quit mid-write never loses the session; the
- * next startup finds it here and resumes the write instead of losing it.
+ * A session is persisted as soon as it's decided (past minSessionSeconds),
+ * before the Airtable call is attempted — not after it succeeds — so a crash
+ * or forced quit mid-write never loses it; the next startup finds it here and
+ * resumes the write. It's a list, not a single slot, so a session still
+ * waiting on its closing write (an outage) isn't overwritten by the next one.
+ *
+ *   lastAliveMs: number | 0      // heartbeat, so a restart knows how long the app was gone
+ *   needsEnd: [{                 // entries deliberately left without an End time because
+ *     recordId, startMs,         // the app lost track of when they ended; shown to the
+ *     facet, label, reason,      // user until dismissed (capped)
+ *     atMs
+ *   }]
  */
+const NEEDS_END_CAP = 25;
+const sameSession = (a, b) => a.startMs === b.startMs && a.facet === b.facet;
+
 class Store {
   constructor(filePath) {
     this.filePath = filePath;
-    this.data = { lastEventNumber: -1, markAdvancePending: false, openSession: null };
+    this.data = {
+      lastEventNumber: -1,
+      markAdvancePending: false,
+      sessions: [],
+      lastAliveMs: 0,
+      needsEnd: [],
+    };
     this._load();
   }
 
   _load() {
     try {
       if (fs.existsSync(this.filePath)) {
-        this.data = Object.assign(this.data, JSON.parse(fs.readFileSync(this.filePath, 'utf8')));
+        const saved = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        // state.json written before sessions became a list held one `openSession`.
+        if (saved.openSession && !Array.isArray(saved.sessions)) saved.sessions = [saved.openSession];
+        delete saved.openSession;
+        this.data = Object.assign(this.data, saved);
         log.info('store: loaded', this.filePath);
       }
     } catch (err) {
@@ -78,17 +100,55 @@ class Store {
     }
   }
 
-  get openSession() {
-    return this.data.openSession;
+  get sessions() {
+    return Array.isArray(this.data.sessions) ? this.data.sessions : [];
   }
 
-  setOpenSession(session) {
-    this.data.openSession = session;
+  /** Insert or update the stored state of one unfinished session. */
+  upsertSession(snapshot) {
+    const list = this.sessions.filter((s) => !sameSession(s, snapshot));
+    list.push(snapshot);
+    this.data.sessions = list;
     this._save();
   }
 
-  clearOpenSession() {
-    this.data.openSession = null;
+  /** Forget a session once its write is fully resolved. */
+  removeSession(session) {
+    this.data.sessions = this.sessions.filter((s) => !sameSession(s, session));
+    this._save();
+  }
+
+  get lastAliveMs() {
+    return this.data.lastAliveMs || 0;
+  }
+
+  setLastAlive(ms) {
+    this.data.lastAliveMs = ms;
+    this._save();
+  }
+
+  get needsEnd() {
+    return Array.isArray(this.data.needsEnd) ? this.data.needsEnd : [];
+  }
+
+  addNeedsEnd(entry) {
+    const list = this.needsEnd.filter((e) => !(entry.recordId && e.recordId === entry.recordId));
+    list.push(entry);
+    this.data.needsEnd = list.slice(-NEEDS_END_CAP);
+    this._save();
+  }
+
+  /** Attach the Airtable record id once a deliberately-open entry has been created. */
+  setNeedsEndRecordId(startMs, facet, recordId) {
+    const e = this.needsEnd.find((x) => x.startMs === startMs && x.facet === facet && !x.recordId);
+    if (e) {
+      e.recordId = recordId;
+      this._save();
+    }
+  }
+
+  clearNeedsEnd() {
+    this.data.needsEnd = [];
     this._save();
   }
 }

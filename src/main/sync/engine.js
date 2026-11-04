@@ -3,6 +3,7 @@
 const EventEmitter = require('events');
 const log = require('../util/logger');
 const { TABLES } = require('../defaults');
+const { TimesheetLinker } = require('../airtable/timesheets');
 
 // Backoff schedule for a durable write that Layer 1 (AirtableClient's own
 // ~31s of retries) couldn't get through — e.g. a sustained outage, not a
@@ -12,6 +13,18 @@ const { TABLES } = require('../defaults');
 // transient failure.
 const WRITE_RETRY_MIN_MS = 3000;
 const WRITE_RETRY_MAX_MS = 5 * 60 * 1000;
+
+// "Is the process itself alive?" heartbeat. If the app was suspended (lid
+// closed, machine asleep, process frozen) the beat stops, and the next event
+// finds a stale beat — so it knows it can't vouch for the time that passed.
+const HEARTBEAT_MS = 5000;
+const PERSIST_BEAT_EVERY = 3; // persist every 3rd beat (~15s) so a restart can measure its own downtime
+const STALL_GAP_MS = 30 * 1000;
+// A restart this short, with the die confirming the face never changed, is
+// treated as continuous (a quick relaunch/update); anything longer isn't vouched for.
+const RESUME_MAX_GAP_MS = 5 * 60 * 1000;
+// How far a die-history event's start may drift from ours and still be "the same session".
+const HISTORY_MATCH_MS = 120 * 1000;
 
 /**
  * Ties the BLE device, the Airtable mapper, and the local store together.
@@ -29,19 +42,28 @@ const WRITE_RETRY_MAX_MS = 5 * 60 * 1000;
  *    live tracking began (i.e. while the app was closed or out of range) and
  *    backfills them. Going forward, live owns everything after connect.
  *
- * A third concern threads through both: DURABILITY. Once a session is real
- * (past minSessionSeconds), its intent — start it, later end it at some time —
- * is persisted to the local store *before* the corresponding Airtable call is
- * attempted, and the history mark only ever advances *after* a write is
- * confirmed. A transient failure (wifi blip, brief outage) retries with
- * backoff instead of silently discarding the session; a crash or forced quit
- * mid-write resumes the same write on the next launch instead of losing it.
- * See _ensureSessionWritten() and _recoverOpenSession().
+ * Two policies thread through both:
+ *
+ *  - DURABILITY. Once a session is real (past minSessionSeconds), its intent —
+ *    start it, later end it at some time — is persisted to the local store
+ *    *before* the corresponding Airtable call is attempted, and the history
+ *    mark only advances *after* a write is confirmed. A transient failure
+ *    retries with backoff instead of silently discarding the session; a crash
+ *    mid-write resumes the same write on the next launch. Creation is
+ *    idempotent: an existing record with the same person and exact Start is
+ *    reused, never duplicated. See _ensureSessionWritten()/_recoverOpenSession().
+ *
+ *  - NEVER GUESS AN END. An End is written only when the app actually saw the
+ *    session end (a flip, a pause) or the die's own history confirms it. When
+ *    it loses track — the Bluetooth link dropped, the computer slept, the app
+ *    restarted and can't vouch for the gap — it leaves the End blank and flags
+ *    the entry (store.needsEnd) so the person notices and sets it themselves.
+ *    See _abandonSession().
  *
  * Emits 'update' with a snapshot for the UI.
  */
 class SyncEngine extends EventEmitter {
-  constructor({ device, mapper, store, airtable, cfg }) {
+  constructor({ device, mapper, store, airtable, cfg, timesheets }) {
     super();
     this.device = device;
     this.mapper = mapper;
@@ -50,9 +72,17 @@ class SyncEngine extends EventEmitter {
     this.cfg = cfg;
     this.hoursTable = cfg.airtable.tables.hoursTarget;
     this.histOpts = { durationLittleEndian: cfg.tracking.historyDurationLittleEndian };
-    // Overridable so tests aren't stuck waiting on real multi-minute backoff.
+    // Pay Period / Adventure Timesheet linking (production only; null otherwise).
+    this.timesheets = timesheets !== undefined
+      ? timesheets
+      : cfg.airtable.linkTimesheets
+        ? new TimesheetLinker(airtable, cfg)
+        : null;
+    // Overridable so tests aren't stuck waiting on real minutes.
     this._writeRetryMinMs = cfg.tracking.writeRetryMinMs ?? WRITE_RETRY_MIN_MS;
     this._writeRetryMaxMs = cfg.tracking.writeRetryMaxMs ?? WRITE_RETRY_MAX_MS;
+    this._stallGapMs = cfg.tracking.stallGapMs ?? STALL_GAP_MS;
+    this._resumeMaxGapMs = cfg.tracking.resumeMaxGapMs ?? RESUME_MAX_GAP_MS;
 
     this.trackingSince = 0;
     this.current = null; // { facet, startMs, tracked, createTimer, session }
@@ -62,13 +92,22 @@ class SyncEngine extends EventEmitter {
     this._reconciling = false;
     // Cleared once we've connected this run. Distinguishes the first connect
     // (recover + backfill legitimate past time) from a later reconnect after a
-    // BLE drop (Option B: the gap was closed at disconnect, don't re-bill it).
+    // BLE drop (the gap is not billed; see _abandonSession).
     this._everReady = false;
+    // True while _onReady is still recovering/reconciling. The bridge emits a
+    // 'facet' event right after 'ready'; handling it mid-startup would start a
+    // second session for the same flip, so it only records the face and lets
+    // _onReady begin the session once it's done.
+    this._initializing = false;
     // Manual pause from the UI. While paused, live tracking is suspended AND
     // reconcile is skipped, so the paused interval is never billed — not live,
     // and not backfilled from the die's onboard history later. In-memory only:
     // a fresh launch starts tracking normally.
     this.paused = false;
+    this._stopped = false;
+    this._heartbeatTimer = null;
+    this._lastBeatMs = Date.now();
+    this._beats = 0;
 
     // Serializes every durable Airtable write (create/close) through a single
     // chain, so overlapping flips can't race each other's create/close calls
@@ -77,6 +116,9 @@ class SyncEngine extends EventEmitter {
     // session, so this always resolves quickly; the actual write happens in
     // the background.
     this._writeChain = Promise.resolve();
+    // Pay Period / Timesheet linking runs beside the write chain, not in it: a
+    // slow lookup must never delay closing an entry.
+    this._linkChain = Promise.resolve();
     // 'ok' | 'retrying' | 'blocked' — surfaced to the UI so a sustained
     // Airtable outage is visible instead of silent.
     this.writeStatus = 'ok';
@@ -90,63 +132,86 @@ class SyncEngine extends EventEmitter {
     );
     this.device.on('status', ({ state }) => this._onStatus(state));
     this.device.on('error', (err) => this._emit({ error: err.message }));
+    this._startHeartbeat();
+  }
+
+  // ---- liveness ----
+
+  _startHeartbeat() {
+    clearInterval(this._heartbeatTimer);
+    this._lastBeatMs = Date.now();
+    this._heartbeatTimer = setInterval(() => {
+      this._lastBeatMs = Date.now();
+      if (++this._beats % PERSIST_BEAT_EVERY === 0) this.store.setLastAlive(this._lastBeatMs);
+    }, HEARTBEAT_MS);
+    if (this._heartbeatTimer.unref) this._heartbeatTimer.unref();
+  }
+
+  /** True when the process went quiet for a long time (asleep/frozen), so
+   * wall-clock "now" can't be trusted as the moment something actually happened. */
+  _processStalled() {
+    return Date.now() - this._lastBeatMs > this._stallGapMs;
   }
 
   // ---- device lifecycle ----
 
   async _onReady() {
-    this.connected = true;
-    this.trackingSince = Date.now();
-    this.deviceFacet = this.device.lastFacet;
+    this._initializing = true;
+    try {
+      this.connected = true;
+      this.trackingSince = Date.now();
+      this.deviceFacet = this.device.lastFacet;
 
-    if (this._everReady) {
-      // Reconnect after a BLE drop. Under Option B the session that was open
-      // when the link dropped was already closed at the disconnect time, and
-      // the disconnected gap is not billed. Mark everything the die recorded
-      // during the gap as handled so reconcile can't back-bill it, then start
-      // fresh below.
-      await this._advanceMarkToHead();
-    } else {
-      this._everReady = true;
-      // First connect this run: recover a session left open when the app last
-      // closed.
-      await this._recoverOpenSession();
-      if (this.store.markAdvancePending) {
-        // The previous run wrote (or was in the middle of writing) a session
-        // it couldn't durably confirm the mark for. Skip past it rather than
-        // re-derive exactly what's handled — the same safety net a disconnect
-        // close uses. Any still-unconfirmed write keeps retrying in the
-        // background regardless (see _recoverOpenSession).
-        log.info('engine: prior run left unmarked live sessions — advancing mark, skipping backfill');
+      if (this._everReady) {
+        // Reconnect after a BLE drop. The session that was open when the link
+        // dropped was left without an End (we don't know when it really ended)
+        // and the disconnected gap is not billed. Mark everything the die
+        // recorded during the gap as handled so reconcile can't back-bill it,
+        // then start fresh below.
         await this._advanceMarkToHead();
       } else {
-        // Backfill anything the die recorded while the app was cleanly closed.
-        await this._reconcile();
+        this._everReady = true;
+        // First connect this run: recover a session left open when the app last
+        // closed.
+        await this._recoverOpenSession();
+        if (this.store.markAdvancePending) {
+          // The previous run wrote (or was in the middle of writing) a session
+          // it couldn't durably confirm the mark for. Skip past it rather than
+          // re-derive exactly what's handled. Any still-unconfirmed write keeps
+          // retrying in the background regardless (see _recoverOpenSession).
+          log.info('engine: prior run left unmarked live sessions — advancing mark, skipping backfill');
+          await this._advanceMarkToHead();
+        } else {
+          // Backfill anything the die recorded while the app was cleanly closed.
+          await this._reconcile();
+        }
       }
-    }
 
-    // Begin the current live session if the device is sitting on a trackable
-    // face — unless the user has tracking paused.
-    if (this.deviceFacet > 0 && !this.paused) {
-      await this._beginSession(this.deviceFacet, Date.now());
-    }
+      // Begin the current live session if the device is sitting on a trackable
+      // face — unless the user has tracking paused. (Idempotent: if recovery
+      // resumed a session on this face, this is a no-op.)
+      if (this.deviceFacet > 0 && !this.paused) {
+        await this._beginSession(this.deviceFacet, Date.now());
+      }
 
-    this._scheduleReconcile();
-    this._retryBlockedWrites();
+      this._scheduleReconcile();
+      this._retryBlockedWrites();
+    } finally {
+      this._initializing = false;
+    }
     this._emit();
   }
 
   _onStatus(state) {
     this.connected = state === 'ready';
     if (state === 'disconnected' || state === 'idle') {
-      // Option B: don't bill the disconnected gap. Close the open session at the
-      // moment the link dropped; a fresh session starts on reconnect. The
-      // history mark is left alone here (GATT is down) — the reconnect advances
-      // it past the gap so reconcile can't duplicate this closed record.
+      // We no longer know what the person is doing, and the link may have been
+      // down for a while before we noticed (a closed lid reports the drop on
+      // wake). So don't write an End we'd be guessing: leave the entry open and
+      // flag it. A fresh session starts on reconnect; the disconnected gap is
+      // not billed.
       if (!this.paused) {
-        this._closeCurrent(Date.now(), { skipHistoryMark: true }).catch((e) =>
-          log.error('engine: close on disconnect', e.message)
-        );
+        this._abandonCurrent('the Bluetooth connection dropped');
       } else {
         this._cancelPendingCreate();
       }
@@ -157,14 +222,24 @@ class SyncEngine extends EventEmitter {
   // ---- live tracking ----
 
   async _onFacet(facet) {
+    const stalled = this._processStalled();
+    this._lastBeatMs = Date.now();
     this.deviceFacet = facet;
     log.info('engine: facet ->', facet);
+    // Startup is still recovering; _onReady begins the session for the latest face.
+    if (this._initializing) return;
     // Paused: reflect the face for display, but never open or close a session.
     if (this.paused) {
       this._emit();
       return;
     }
-    await this._closeCurrent(Date.now());
+    if (stalled) {
+      // We were asleep/frozen: this event may be arriving long after the flip
+      // really happened, so "now" isn't a trustworthy End.
+      this._abandonCurrent('the computer was asleep or the app was frozen when the face changed');
+    } else {
+      await this._closeCurrent(Date.now());
+    }
     await this._beginSession(facet, Date.now());
     this._updateCurrentFace(facet); // fire-and-forget; for Airtable visibility
     this._emit();
@@ -180,7 +255,31 @@ class SyncEngine extends EventEmitter {
       .catch((e) => log.warn('engine: could not update Current Face', e.message));
   }
 
+  _newSession(facet, startMs, extra = {}) {
+    return {
+      facet,
+      startMs,
+      airtableRecordId: null,
+      pendingEndMs: null,
+      abandoned: false,
+      abandonReason: null,
+      payPeriodRange: null,
+      linked: false,
+      closed: false,
+      ...extra,
+    };
+  }
+
   async _beginSession(facet, startMs) {
+    const cur = this.current;
+    if (cur && cur.facet === facet) {
+      // Already tracking (or waiting out minSessionSeconds on) this exact face.
+      // A second call for the same flip — the bridge's 'ready' and 'facet'
+      // events both lead here on connect — must not start a second session.
+      return;
+    }
+    if (cur) await this._closeCurrent(startMs); // never orphan a different face's session
+
     if (!this.mapper.isTrackable(facet)) {
       this.current = { facet, startMs, tracked: false, session: null, createTimer: null };
       log.info('engine: facet', facet, 'is not trackable (pause/idle/unmapped)');
@@ -190,27 +289,23 @@ class SyncEngine extends EventEmitter {
     // nudges). The session object exists from the moment of the flip, but
     // nothing is persisted or written until the timer fires — a sub-threshold
     // nudge is deliberately never tracked, durably or otherwise.
-    const session = {
-      facet,
-      startMs,
-      airtableRecordId: null,
-      pendingEndMs: null,
-      skipHistoryMark: false,
-      closed: false,
-    };
-    this.current = { facet, startMs, tracked: true, session, createTimer: null };
+    const session = this._newSession(facet, startMs);
+    const c = { facet, startMs, tracked: true, session, createTimer: null };
+    this.current = c;
     const delayMs = this.cfg.tracking.minSessionSeconds * 1000;
-    this.current.createTimer = setTimeout(() => {
-      this.current.createTimer = null;
+    c.createTimer = setTimeout(() => {
+      c.createTimer = null;
+      if (this._stopped) return;
       // Persisted BEFORE the Airtable call is attempted: a crash or forced
       // quit from this point on resumes the write on next launch instead of
       // losing the session (see _recoverOpenSession).
-      this.store.setOpenSession(this._sessionSnapshot(session));
+      this.store.upsertSession(this._sessionSnapshot(session));
       this._enqueueWrite(() => this._ensureSessionWritten(session));
     }, delayMs);
   }
 
-  async _closeCurrent(endMs, { skipHistoryMark = false } = {}) {
+  /** End the current session at a moment we actually witnessed. */
+  async _closeCurrent(endMs) {
     const c = this.current;
     this.current = null;
     if (!c) return;
@@ -225,15 +320,12 @@ class SyncEngine extends EventEmitter {
 
     const session = c.session;
     session.pendingEndMs = endMs;
-    session.skipHistoryMark = skipHistoryMark;
     // Flag the mark as unconfirmed the moment we decide to close, not after
     // the write lands. If the app crashes anywhere before this write is
     // confirmed, the next startup skips reconcile and jumps the mark to head
-    // instead of racing to re-derive exactly what's already handled — the
-    // same safety net a disconnect close already relied on, now covering
-    // every close.
+    // instead of racing to re-derive exactly what's already handled.
     this.store.setMarkAdvancePending(true);
-    this.store.setOpenSession(this._sessionSnapshot(session));
+    this.store.upsertSession(this._sessionSnapshot(session));
 
     const durationSec = (endMs - session.startMs) / 1000;
     if (durationSec < this.cfg.tracking.minSessionSeconds) {
@@ -247,6 +339,58 @@ class SyncEngine extends EventEmitter {
 
     // Not awaited: a write stuck retrying must never block the next flip.
     this._enqueueWrite(() => this._ensureSessionWritten(session));
+  }
+
+  /** The current session ended at a moment we can't vouch for: leave its End blank. */
+  _abandonCurrent(reason) {
+    const c = this.current;
+    this.current = null;
+    if (!c) return;
+    if (c.createTimer) {
+      clearTimeout(c.createTimer);
+      log.info('engine: facet', c.facet, 'was a sub-threshold nudge, discarded');
+      return;
+    }
+    if (!c.tracked || !c.session) return;
+    this._abandonSession(c.session, reason);
+  }
+
+  /**
+   * Stop tracking a session WITHOUT writing an End. The entry still gets
+   * created if it hasn't been (its Start was witnessed), but is left open on
+   * purpose and flagged, so the person knows to set the End themselves rather
+   * than trusting a time the app made up.
+   */
+  _abandonSession(session, reason) {
+    session.abandoned = true;
+    session.abandonReason = reason;
+    // The die will record this session in its history; keep reconcile from
+    // re-importing it as a second entry.
+    this.store.setMarkAdvancePending(true);
+    this.store.upsertSession(this._sessionSnapshot(session));
+    const m = this.mapper.forFacet(session.facet);
+    log.warn(
+      'engine: lost track of face',
+      session.facet,
+      `(${reason}) — leaving the End blank for the person to set`
+    );
+    this.store.addNeedsEnd({
+      recordId: session.airtableRecordId,
+      startMs: session.startMs,
+      facet: session.facet,
+      label: (m && m.adventureName) || `Face ${session.facet}`,
+      reason,
+      atMs: Date.now(),
+    });
+    this._enqueueWrite(() => this._ensureSessionWritten(session));
+    this._emit();
+  }
+
+  /** The person has seen the "needs an End time" notice. */
+  dismissNeedsEnd() {
+    this.store.clearNeedsEnd();
+    this._emit();
+    return this.snapshot();
   }
 
   _cancelPendingCreate() {
@@ -265,7 +409,18 @@ class SyncEngine extends EventEmitter {
       startMs: session.startMs,
       airtableRecordId: session.airtableRecordId,
       pendingEndMs: session.pendingEndMs,
+      abandoned: session.abandoned,
+      abandonReason: session.abandonReason,
     };
+  }
+
+  _sessionFromStore(open) {
+    return this._newSession(open.facet, open.startMs, {
+      airtableRecordId: open.airtableRecordId ?? null,
+      pendingEndMs: open.pendingEndMs ?? null,
+      abandoned: !!open.abandoned,
+      abandonReason: open.abandonReason || null,
+    });
   }
 
   /** Chain a durable-write task after whatever's already in flight. Never
@@ -288,11 +443,13 @@ class SyncEngine extends EventEmitter {
    * first ~31s of transient failures — reaching here means a sustained
    * outage). Gives up only when `fn` throws a non-retryable error (a real
    * misconfiguration, not a network problem), so the app doesn't hammer a
-   * dead token or missing table forever.
+   * dead token or missing table forever. A stopped engine stops retrying; the
+   * unfinished session stays in the store for the next engine to recover.
    */
   async _retryUntilDone(fn, label) {
     let delay = this._writeRetryMinMs;
     for (;;) {
+      if (this._stopped) return { ok: false, err: new Error('engine stopped') };
       try {
         const result = await fn();
         this._setWriteStatus('ok');
@@ -312,28 +469,89 @@ class SyncEngine extends EventEmitter {
   }
 
   /**
+   * An existing Hours record for this person with exactly this Start, or null.
+   * This is what makes creation idempotent: the same session written twice —
+   * a retry after a response was lost, a restarted engine recovering a session
+   * its predecessor already wrote — finds its own record instead of adding a
+   * duplicate payroll row.
+   */
+  async _findExistingHours(startMs, facet) {
+    const hf = this.cfg.airtable.fields.hours;
+    const iso = new Date(startMs).toISOString();
+    const fields = [hf.name, hf.start, hf.adventure];
+    if (hf.payPeriodRange) fields.push(hf.payPeriodRange);
+    const recs = await this.at.listRecords(this.hoursTable, {
+      filterByFormula: `IS_SAME({${hf.start}}, '${iso}', 'second')`,
+      fields,
+    });
+    const userId = this.mapper.hoursUserId;
+    const m = this.mapper.forFacet(facet);
+    return (
+      recs.find((r) => {
+        const start = r.fields[hf.start];
+        if (!start || new Date(start).getTime() !== startMs) return false;
+        const name = r.fields[hf.name];
+        if (userId && (!name || name.id !== userId)) return false;
+        if (m && m.adventureId) {
+          const adv = (r.fields[hf.adventure] || []).map((a) => (a && a.id) || a);
+          if (!adv.includes(m.adventureId)) return false;
+        }
+        return true;
+      }) || null
+    );
+  }
+
+  /** Create the Hours record for a session, or return the one that already exists. */
+  async _createOrReuseHours(facet, startMs, extraFields = null) {
+    const existing = await this._findExistingHours(startMs, facet);
+    if (existing) {
+      log.info('engine: Hours already exists for this start —', existing.id, '(not creating a duplicate)');
+      return existing;
+    }
+    const fields = this.mapper.buildHoursFields(facet, startMs);
+    if (extraFields) Object.assign(fields, extraFields);
+    return this.at.createRecord(this.hoursTable, fields);
+  }
+
+  /**
    * Ensure one session is fully and durably written: create it if it doesn't
-   * exist in Airtable yet, then close it if an end time has been requested.
-   * Safe to call more than once for the same session (e.g. a stale re-enqueue
-   * racing a call that already finished) — `session.closed` guards against
-   * doing the close twice.
+   * exist in Airtable yet, then close it if an end time has been requested —
+   * or, if it was abandoned, leave it open on purpose. Safe to call more than
+   * once for the same session (e.g. a stale re-enqueue racing a call that
+   * already finished) — `session.closed` guards against doing it twice.
    */
   async _ensureSessionWritten(session) {
-    if (session.closed) return;
+    if (session.closed || this._stopped) return;
 
     if (session.airtableRecordId == null) {
       const { ok, result } = await this._retryUntilDone(
-        () => this.at.createRecord(this.hoursTable, this.mapper.buildHoursFields(session.facet, session.startMs)),
+        () => this._createOrReuseHours(session.facet, session.startMs),
         'create Hours record'
       );
-      if (!ok) return; // non-retryable; stays pending, retried on reconnect/relaunch
+      if (!ok) return; // non-retryable/stopped; stays pending, retried on reconnect/relaunch
       session.airtableRecordId = result.id;
-      this.store.setOpenSession(this._sessionSnapshot(session));
+      session.payPeriodRange = (result.fields && result.fields[this.cfg.airtable.fields.hours.payPeriodRange]) || null;
+      this.store.upsertSession(this._sessionSnapshot(session));
+      if (session.abandoned) {
+        this.store.setNeedsEndRecordId(session.startMs, session.facet, session.airtableRecordId);
+      }
       log.info('engine: opened Hours', result.id, 'face', session.facet);
+      this._linkInBackground(session);
       this._emit();
     }
 
-    if (session.closed || session.pendingEndMs == null) return;
+    if (session.closed) return;
+
+    if (session.abandoned) {
+      // Created, End deliberately left blank. Nothing more to write; the
+      // session is resolved as far as the app is concerned.
+      session.closed = true;
+      this.store.removeSession(session);
+      this._emit();
+      return;
+    }
+
+    if (session.pendingEndMs == null) return;
 
     const endMs = session.pendingEndMs;
     const { ok } = await this._retryUntilDone(
@@ -345,70 +563,131 @@ class SyncEngine extends EventEmitter {
     const durationSec = (endMs - session.startMs) / 1000;
     log.info('engine: closed Hours', session.airtableRecordId, 'duration', durationSec.toFixed(0), 's');
 
-    if (session.skipHistoryMark) {
-      // GATT is down (disconnect close) — can't read the device head right
-      // now. markAdvancePending is already true; the next connect/startup
-      // resolves it via _advanceMarkToHead().
-    } else {
-      try {
-        const head = await this.device.getLastEventNumber(this.histOpts);
-        if (head >= 0) this.store.setLastEventNumber(head);
-        this.store.setMarkAdvancePending(false);
-      } catch (e) {
-        log.warn('engine: could not read head event after close', e.message);
-        // leave markAdvancePending true; resolved on the next connect
-      }
+    try {
+      const head = await this.device.getLastEventNumber(this.histOpts);
+      if (head >= 0) this.store.setLastEventNumber(head);
+      this.store.setMarkAdvancePending(false);
+    } catch (e) {
+      log.warn('engine: could not read head event after close', e.message);
+      // leave markAdvancePending true; resolved on the next connect
     }
 
-    // Guard against clobbering a newer session's pointer — this write may be
-    // finishing well after the fact (a long retry, or a recovered session).
-    if (this.store.openSession && this.store.openSession.airtableRecordId === session.airtableRecordId) {
-      this.store.clearOpenSession();
-    }
+    this.store.removeSession(session);
     this._emit();
   }
 
-  /** Re-attempt a write that previously gave up as non-retryable ("blocked"),
+  /**
+   * Attach an Hours entry to its Pay Period and Adventure Timesheet, off the
+   * critical path: a slow or failing lookup must never delay writing an End or
+   * lose time. If it can't be done now, the base's own automations still link
+   * the entry once it has an End.
+   */
+  _linkInBackground(session) {
+    if (!this.timesheets || session.linked) return;
+    this._linkChain = this._linkChain.then(async () => {
+      const linked = await this._linkHours({
+        recordId: session.airtableRecordId,
+        facet: session.facet,
+        range: session.payPeriodRange,
+      });
+      if (linked) session.linked = true;
+    });
+  }
+
+  async _linkHours({ recordId, facet, range }) {
+    if (!this.timesheets || this._stopped || !recordId || !range) return false;
+    const hf = this.cfg.airtable.fields.hours;
+    const m = this.mapper.forFacet(facet);
+    try {
+      const r = await this.timesheets.resolve({
+        rangeText: range,
+        roleId: m && m.billableRoleId,
+        adventureId: m && m.adventureId,
+        userId: this.mapper.hoursUserId,
+      });
+      if (!r) {
+        log.info('engine: no pay period/timesheet resolved for', recordId, '— leaving it to the base automations');
+        return false;
+      }
+      await this.at.updateRecord(this.hoursTable, recordId, {
+        [hf.payPeriod]: [r.payPeriodId],
+        [hf.timesheet]: [r.timesheetId],
+      });
+      log.info('engine: linked', recordId, 'to timesheet', r.timesheetId, r.created ? '(created)' : '');
+      return true;
+    } catch (e) {
+      log.warn('engine: could not link timesheet (the base automation will pick it up):', e.message);
+      return false;
+    }
+  }
+
+  /** Re-attempt writes that previously gave up as non-retryable ("blocked"),
    * triggered on reconnect and on the reconcile interval. A real fix (rotated
    * token, restored table) needs a trigger like this since nothing else would
    * ever retry it. */
   _retryBlockedWrites() {
     if (this.writeStatus !== 'blocked') return;
-    const open = this.store.openSession;
-    if (!open) return;
     const live = this.current && this.current.session;
-    const session =
-      live && live.facet === open.facet && live.startMs === open.startMs
-        ? live
-        : {
-            facet: open.facet,
-            startMs: open.startMs,
-            airtableRecordId: open.airtableRecordId ?? null,
-            pendingEndMs: open.pendingEndMs ?? null,
-            skipHistoryMark: false,
-            closed: false,
-          };
-    log.info('engine: retrying a previously blocked write');
-    this._enqueueWrite(() => this._ensureSessionWritten(session));
+    for (const open of this.store.sessions) {
+      const session =
+        live && live.facet === open.facet && live.startMs === open.startMs
+          ? live
+          : this._sessionFromStore(open);
+      log.info('engine: retrying a previously blocked write');
+      this._enqueueWrite(() => this._ensureSessionWritten(session));
+    }
   }
 
   // ---- recovery + reconcile ----
 
+  /**
+   * First connect after a launch: pick up whatever the previous run left
+   * unfinished. Sessions with a recorded end (or an abandon decision) just
+   * resume their write. The one session that was still being tracked live
+   * when the app stopped needs a decision (see _recoverLiveSession).
+   */
   async _recoverOpenSession() {
-    const open = this.store.openSession;
-    if (!open) return;
+    const stored = [...this.store.sessions].sort((a, b) => a.startMs - b.startMs);
+    if (!stored.length) return;
 
-    const session = {
-      facet: open.facet,
-      startMs: open.startMs,
-      airtableRecordId: open.airtableRecordId ?? null,
-      pendingEndMs: open.pendingEndMs ?? null,
-      skipHistoryMark: false,
-      closed: false,
-    };
+    const live = [];
+    for (const open of stored) {
+      const session = this._sessionFromStore(open);
+      if (session.abandoned || session.pendingEndMs != null) {
+        // A close was requested (or the End was deliberately withheld) before
+        // the app stopped, but the write never finished. Force the mark-skip
+        // safety net for this startup — a prior run's own reconnect could have
+        // cleared it while this write was still retrying.
+        this.store.setMarkAdvancePending(true);
+        log.info('engine: resuming an unfinished write from a previous run');
+        this._enqueueWrite(() => this._ensureSessionWritten(session));
+      } else {
+        live.push(session);
+      }
+    }
+    // Only the most recent session can legitimately have been live.
+    for (const stale of live.slice(0, -1)) this._abandonSession(stale, 'the app was restarted');
+    if (live.length) await this._recoverLiveSession(live[live.length - 1]);
+  }
 
-    if (session.pendingEndMs == null && open.facet === this.deviceFacet) {
-      // Same face still up: resume the existing live session in place.
+  /**
+   * A session was still being tracked when the app stopped. Only carry on with
+   * it if we can vouch for the time that passed: the gap was short AND the die
+   * confirms nothing changed. If the die's own history shows how it ended, use
+   * that (the die witnessed it). Otherwise we don't know — leave the End blank.
+   */
+  async _recoverLiveSession(session) {
+    const gapMs = this.store.lastAliveMs ? Date.now() - this.store.lastAliveMs : Infinity;
+    let head = -1;
+    try {
+      head = await this.device.getLastEventNumber(this.histOpts);
+    } catch (e) {
+      log.warn('engine: could not read the die while recovering', e.message);
+    }
+    const dieUnchanged = head >= 0 && head <= this.store.lastEventNumber && !this.store.markAdvancePending;
+
+    if (session.facet === this.deviceFacet && dieUnchanged && gapMs <= this._resumeMaxGapMs) {
+      // A quick relaunch with the die untouched: carry on with the same entry.
       this.current = { facet: session.facet, startMs: session.startMs, tracked: true, createTimer: null, session };
       log.info(
         'engine: resumed open session',
@@ -416,7 +695,6 @@ class SyncEngine extends EventEmitter {
         'face',
         session.facet
       );
-      this.deviceFacet = 0; // prevent _onReady from opening a duplicate for this face
       if (session.airtableRecordId == null) {
         // The create from before the restart never confirmed — finish it now.
         this._enqueueWrite(() => this._ensureSessionWritten(session));
@@ -424,33 +702,29 @@ class SyncEngine extends EventEmitter {
       return;
     }
 
-    if (session.pendingEndMs != null) {
-      // A close was requested (by this run or a previous one) but never
-      // confirmed written. Force the mark-skip safety net for this startup —
-      // it may already be set from before, but a prior run's own reconnect
-      // could have cleared it while this write was still retrying.
+    // We can't vouch for the interval. Did the die witness how it ended?
+    let recs = [];
+    try {
+      recs = await this.device.readHistory(this.store.lastEventNumber + 1, this.histOpts);
+    } catch (e) {
+      log.warn('engine: could not read the die history while recovering', e.message);
+    }
+    const match = recs.find(
+      (r) => r.facet === session.facet && Math.abs(r.startMs - session.startMs) < HISTORY_MATCH_MS
+    );
+    if (match) {
+      session.pendingEndMs = match.endMs;
       this.store.setMarkAdvancePending(true);
-      log.info('engine: resuming an unconfirmed close from a previous run');
+      this.store.upsertSession(this._sessionSnapshot(session));
       this._enqueueWrite(() => this._ensureSessionWritten(session));
+      log.info('engine: finalizing recovered session from the die history', session.airtableRecordId || '(pending create)');
       return;
     }
 
-    // Face changed while we were off: the session ended onboard. Finalize its
-    // record from history if we can find the matching event, else best-effort.
-    try {
-      const recs = await this.device.readHistory(this.store.lastEventNumber + 1, this.histOpts);
-      const match = recs.find(
-        (r) => r.facet === open.facet && Math.abs(r.startMs - open.startMs) < 120000
-      );
-      const endMs = match ? match.endMs : open.startMs;
-      session.pendingEndMs = endMs;
-      this.store.setMarkAdvancePending(true);
-      this.store.setOpenSession(this._sessionSnapshot(session));
-      this._enqueueWrite(() => this._ensureSessionWritten(session));
-      log.info('engine: finalizing recovered session', session.airtableRecordId || '(pending create)');
-    } catch (e) {
-      log.warn('engine: could not finalize recovered session', e.message);
-    }
+    const why = Number.isFinite(gapMs)
+      ? `the app was closed for ${Math.max(1, Math.round(gapMs / 60000))} min`
+      : 'the app was restarted';
+    this._abandonSession(session, why);
   }
 
   /**
@@ -485,6 +759,7 @@ class SyncEngine extends EventEmitter {
       const start = this.store.lastEventNumber + 1;
       const recs = await this.device.readHistory(start, this.histOpts);
       let imported = 0;
+      const hf = this.cfg.airtable.fields.hours;
       for (const r of recs) {
         // Live owns sessions that completed at/after we started tracking.
         if (r.endMs >= this.trackingSince) continue;
@@ -492,14 +767,17 @@ class SyncEngine extends EventEmitter {
         if (r.durationSeconds < this.cfg.tracking.minSessionSeconds) continue;
         if (!this.mapper.isTrackable(r.facet)) continue;
 
-        const fields = this.mapper.buildHoursFields(r.facet, r.startMs);
-        Object.assign(fields, this.mapper.endFields(r.endMs));
-        await this.at.createRecord(this.hoursTable, fields);
+        // The die itself recorded this End, so it's safe to write.
+        const rec = await this._createOrReuseHours(r.facet, r.startMs, this.mapper.endFields(r.endMs));
         imported++;
         // Advance past this event as soon as it's written, so a later failure
         // in this same loop can't re-import already-written sessions (duplicate
         // Hours entries) on the next reconcile.
         this.store.setLastEventNumber(r.eventNumber);
+        const range = rec.fields && rec.fields[hf.payPeriodRange];
+        this._linkChain = this._linkChain.then(() =>
+          this._linkHours({ recordId: rec.id, facet: r.facet, range })
+        );
       }
       this.store.setLastEventNumber(head);
       if (imported) log.info('engine: reconcile backfilled', imported, 'sessions');
@@ -631,6 +909,9 @@ class SyncEngine extends EventEmitter {
       // 'ok' | 'retrying' | 'blocked' — a save to Airtable that hasn't landed yet.
       writeStatus: this.writeStatus,
       writeStatusSince: this.writeStatusSince,
+      // Entries left without an End because the app lost track — the person
+      // needs to set those themselves.
+      needsEnd: this.store.needsEnd,
       ...extra,
     };
   }
@@ -640,9 +921,14 @@ class SyncEngine extends EventEmitter {
   }
 
   async stop() {
+    this._stopped = true;
     clearInterval(this._reconcileTimer);
+    clearInterval(this._heartbeatTimer);
     this._cancelPendingCreate();
-    // Leave the open record open; it will be finalized on next launch from history.
+    // Record when we stopped, so the next launch can tell a quick relaunch from
+    // a long absence. The open record is left as-is; the next launch decides
+    // whether it can vouch for it (see _recoverLiveSession).
+    this.store.setLastAlive(Date.now());
   }
 }
 
