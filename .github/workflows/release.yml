@@ -22,13 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Pinned to macos-14: electron-builder 24.13.3's Developer ID keychain
-          # setup (security set-key-partition-list) fails on the newest macos
-          # runners with "SecKeychainUnlock: passphrase not correct", regardless
-          # of the cert password. macos-14 avoids that bug and — unlike the older
-          # macos-13 image, which GitHub is winding down and can leave jobs
-          # queued for a long time — is reliably available.
-          - os: macos-14
+          # Pinned to macos-15-intel: electron-builder 24.13.3's Developer ID
+          # keychain setup (security set-key-partition-list) fails on the newest
+          # macos runners with "SecKeychainUnlock: passphrase not correct",
+          # regardless of the cert password, so this stays off macos-latest.
+          # macos-14 avoided it too but GitHub retired that image (Dec 2026:
+          # "configuration 'macos-14-arm64-us-default' is not supported").
+          # The Intel image is used because the arm64 macos-15 pool repeatedly
+          # failed to pick up jobs (capacity). The build is universal, so the
+          # installer runs natively on both Intel and Apple-silicon Macs.
+          - os: macos-15-intel
             platform: mac
           - os: windows-latest
             platform: win
