@@ -221,6 +221,10 @@ that instead of silently losing time:
   restarted engine or a duplicated event can never add a second payroll row. `_beginSession`
   is also idempotent, and the bridge's `facet` event that follows `ready` on every connect is
   deferred until startup recovery finishes (both used to start their own session).
+- **Only one copy of the app can run** (`app.requestSingleInstanceLock()` in `main.js`). Two
+  copies both connect to the same die — the OS shares the Bluetooth link — and each logs every
+  flip, which wrote entries two or three times over. A second launch just shows the running
+  window. Copies older than v0.1.23 don't check the lock, so quit every copy once after updating.
 - **An End is written only when the app actually saw the session end** (a face flip, the Pause
   button) **or the die's own history confirms it.** When it loses track — the Bluetooth link
   drops, the computer slept or the app froze (heartbeat gap > 30s), or the app restarted and

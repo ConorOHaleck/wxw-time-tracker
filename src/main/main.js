@@ -492,28 +492,49 @@ ipcMain.handle('settings:save', async (_e, incoming) => {
 });
 
 // ---- app lifecycle ----
-app.whenReady().then(() => {
-  if (process.platform === 'win32') app.setAppUserModelId('com.whatbywhen.wxw-time-tracker');
-  createWindow();
-  createTray();
-  init().catch((err) => {
-    log.error('app: init crashed', err.stack || err.message);
-    sendToRenderer('fatal', err.message);
+
+// Only one copy may run. Two copies both connect to the same die (the OS
+// shares the Bluetooth link) and each logs every flip, which wrote every
+// entry two or three times. A second launch hands off to the running copy
+// and exits.
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) {
+  log.info('app: already running — handing off to the existing copy');
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    log.info('app: second launch blocked — showing the running copy');
+    app.whenReady().then(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    });
   });
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
+  app.whenReady().then(() => {
+    if (process.platform === 'win32') app.setAppUserModelId('com.whatbywhen.wxw-time-tracker');
+    createWindow();
+    createTray();
+    init().catch((err) => {
+      log.error('app: init crashed', err.stack || err.message);
+      sendToRenderer('fatal', err.message);
+    });
 
-  // Boot smoke test: launch, run startup, then quit. Set TIMEFLIP_SMOKE=1.
-  if (process.env.TIMEFLIP_SMOKE) {
-    setTimeout(() => {
-      log.info('smoke: auto-quit');
-      app.isQuitting = true;
-      app.quit();
-    }, 4000);
-  }
-});
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+
+    // Boot smoke test: launch, run startup, then quit. Set TIMEFLIP_SMOKE=1.
+    if (process.env.TIMEFLIP_SMOKE) {
+      setTimeout(() => {
+        log.info('smoke: auto-quit');
+        app.isQuitting = true;
+        app.quit();
+      }, 4000);
+    }
+  });
+}
 
 app.on('window-all-closed', () => {
   // Stay alive in the tray.
